@@ -36,6 +36,7 @@ class ChamberShardTotals:
     scaled_weight_sum: int
     scaled_loss_sum: int
     tree_digest: str
+    fence_epoch: int = 1
 
     def mean_vector(self) -> tuple[float, ...]:
         if self.scaled_weight_sum <= 0:
@@ -60,6 +61,7 @@ class ChamberShardTotals:
             "scaled_weight_sum": self.scaled_weight_sum,
             "scaled_loss_sum": self.scaled_loss_sum,
             "tree_digest": self.tree_digest,
+            "fence_epoch": self.fence_epoch,
         }
 
     @classmethod
@@ -75,6 +77,7 @@ class ChamberShardTotals:
             scaled_weight_sum=int(data["scaled_weight_sum"]),
             scaled_loss_sum=int(data["scaled_loss_sum"]),
             tree_digest=str(data["tree_digest"]),
+            fence_epoch=int(data.get("fence_epoch", 1)),
         )
 
 
@@ -90,6 +93,7 @@ class ChamberAccumulatorSnapshot:
     scaled_loss_sum: int
     committed_keys: tuple[str, ...]
     state_digest: str
+    fence_epoch: int = 1
 
     def mean_vector(self) -> tuple[float, ...]:
         if self.scaled_weight_sum <= 0:

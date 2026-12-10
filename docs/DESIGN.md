@@ -9,7 +9,7 @@
 1. **因果与掩码边界清晰**：截断时间戳之后的脉冲不得进入当前窗口统计；定位焊与无效电弧帧对均值、方差、归约和及梯度更新贡献严格为零。
 2. **大偏移低方差数值稳健**：加速电压（约 150 kV）和聚焦线圈电流（约 615 mA）通常存在大直流偏置与微小波动，特征统计必须规避大数相减带来的有效位丢失，并在零方差与空焊道时安全退化。
 3. **批大小与顺序无关**：无论以单条、微批、整批、乱序、多腔室分片或带填充帧方式执行，梯度累积结果、整数归约和与参数更新结果均保持一致。
-4. **事务化状态一致与回滚隔离**：提交、重放、滞后撤回与工艺版本回滚均通过 SQLite WAL 的 `BEGIN IMMEDIATE` 事务落盘，回滚后发出新单调工艺版本号，确保旧版本暂存或滞后批次无法污染下游状态。
+4. **事务化状态一致与回滚隔离**：提交、重放、滞后撤回与工艺版本回滚均通过 SQLite WAL 的 `BEGIN IMMEDIATE` 事务落盘。工艺归属（`spec_version`）与写入围栏（`fence_epoch`）解耦：回滚后沿用原工艺号但分配新的单调围栏纪元，旧版本暂存或同号滞后批次均无法污染下游状态，且裁决写入 `rollback_decisions` 留档。
 
 ## 2. 模块依赖拓扑（DAG）
 
@@ -42,8 +42,12 @@ seam_pulse_intake
 
 `weld_state_journal` 使用 SQLite WAL 模式并显式开启 `BEGIN IMMEDIATE` 写锁：
 - 提交检查点时校验 `batch_key` 幂等性：相同摘要直接返回历史检查点，不同摘要抛出冲突错误。
-- 校验 `spec_version` 与 `expected_revision`：乐观锁失配时立即中止事务。
-- 执行 `rollback_to_spec` 时将高于目标版本的检查点标记为 `ROLLED_BACK`，恢复目标版本的模型权重与步进计数，并分配新的递增生效版本号。`WeldAlignmentPipeline` 同步刷新 `chamber_reducer`、`beam_param_step` 与 `spatter_drift_gate` 的版本围栏并清空暂存微批缓冲。
+- 校验 `spec_version`、`expected_revision` 与可选 `expected_fence_epoch`：乐观锁或围栏失配时立即中止事务。
+- **回滚裁决（归属与围栏解耦）**：`rollback_to_spec` 不再签发新 `spec_version`，而是把目标工艺号重新置为 `ACTIVE`（保留稳定工艺归属），同时把全局单调 `fence_epoch` 加一作为写入围栏。高于目标版本的检查点标记为 `ROLLED_BACK`，目标工艺线幸存的 `COMMITTED` 检查点通过整数分片合并重算出 `restored_totals`，模型权重与步进计数恢复到目标快照，裁决写入 `rollback_decisions`。
+- **下游即时对齐**：`WeldAlignmentPipeline` 用重建 totals 重置 `chamber_reducer`（新纪元围栏）、恢复 `beam_param_step` 权重与步号、同步 `spatter_drift_gate`，并仅按当前工艺线的持久化告警重建腔室计数，旧纪元告警不再混入当前视图。
+- **重启重算一致**：重启后 `_restore_in_memory_state` 走与回滚相同的重放路径——按当前 `ACTIVE` 工艺线重放幸存 `COMMITTED` 分片（受信重放豁免纪元校验，仍校验工艺号与维度），告警按当前视图重建，得到与回滚即时结果逐位一致的累加器摘要。
+- **滞后微批隔离**：在线写入路径上，归约器 `apply_shard` 与优化器 `stage_micro_batch` 同时校验工艺号与围栏纪元；纪元失配抛出 `SpecVersionFenceError`/`GradientFenceError`，journal 层抛出 `FenceEpochConflictError`，HTTP 统一映射为 `409 Conflict`。
+- **成本**：回滚/重启重放为 O(B) 次整数加法（B 为幸存检查点数），额外内存仅 O(B) 存放已应用批次键；大批量焊缝的单批耗时与峰值内存维持线性，不引入二次扫描。
 
 ## 4. 第二阶段演进接口预留
 

@@ -39,7 +39,7 @@ PYTHONPATH=src python3 -m ebw_titanium_weld.cli serve --host 127.0.0.1 --port 80
 | `chamber_reducer` | 固定 `10^12` 整数缩放二叉树归约器，保障跨腔室与微批累积的严格可结合与可交换性，并支持精确整数减法撤回 |
 | `beam_param_step` | 焊缝熔深线性模型微批梯度暂存、L2 范数裁剪、焊道步进衰减学习率调度与工艺版本围栏 |
 | `spatter_drift_gate` | 金属蒸气羽流/飞溅异常平滑衰减与隔离门、极端热峰安全归一化权重计算、过期工艺版本拦截 |
-| `weld_state_journal` | SQLite WAL 持久化账本（`weld_spec_versions`、`seam_checkpoints`、`spatter_quarantine`），提供 `BEGIN IMMEDIATE` 乐观并发锁、幂等提交、滞后焊道撤回与版本回滚指令 |
+| `weld_state_journal` | SQLite WAL 持久化账本（`weld_spec_versions`、`seam_checkpoints`、`spatter_quarantine`、`rollback_decisions`），提供 `BEGIN IMMEDIATE` 乐观并发锁、幂等提交、单调 `fence_epoch` 纪元围栏、滞后焊道撤回与归属保留的版本回滚指令 |
 | `bead_parity_bench` | 六种执行形态（单条/微批/整批/乱序/多腔室/含填充）等价探针、故障注入回放与 `tracemalloc` 线性内存压测 |
 
 ## HTTP API 路由
@@ -49,11 +49,11 @@ PYTHONPATH=src python3 -m ebw_titanium_weld.cli serve --host 127.0.0.1 --port 80
 - `GET /healthz`：存活检测与当前生效工艺版本查询
 - `GET /routes`：查看已注册端点清单
 - `GET /api/v1/welds/specs`：查询生效焊道工艺版本、历史版本、提交检查点、飞溅隔离数与累加器快照
-- `POST /api/v1/welds/commit`：提交一批电子束脉冲帧，支持 `cutoff_ts_ms`、`micro_batch_size` 与 `expected_revision`
+- `POST /api/v1/welds/commit`：提交一批电子束脉冲帧，支持 `cutoff_ts_ms`、`micro_batch_size`、`expected_revision` 与 `expected_fence_epoch`（滞后纪元返回 409）
 - `POST /api/v1/welds/retract`：按 `batch_key` 撤回滞后异常焊道并执行精确整数回退
-- `POST /api/v1/welds/rollback`：回滚至目标 `target_spec_version`，同步重置并围栏隔离下游累加器、优化器与异常门
+- `POST /api/v1/welds/rollback`：回滚至目标 `target_spec_version`，沿用原工艺号保归属、推进单调 `fence_epoch` 挡旧写，事务内重算整数总账并隔离优化器与异常门
 
-详细数据契约与设计约束见 [docs/SPEC.md](docs/SPEC.md) 与 [docs/DESIGN.md](docs/DESIGN.md)。
+详细数据契约与设计约束见 [docs/SPEC.md](docs/SPEC.md) 与 [docs/DESIGN.md](docs/DESIGN.md)；回滚“保归属 vs 挡旧写”的系统裁决见 [docs/ADR-001-rollback-fence-epoch.md](docs/ADR-001-rollback-fence-epoch.md)。
 
 ## 后续扩展方向
 

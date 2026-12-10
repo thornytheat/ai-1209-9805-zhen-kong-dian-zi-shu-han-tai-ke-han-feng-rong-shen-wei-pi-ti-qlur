@@ -10,7 +10,7 @@ from typing import Sequence
 
 from ebw_titanium_weld.beam_param_step.contracts import BeamOptimizerConfig, GradientFenceError
 from ebw_titanium_weld.beam_param_step.service import BeamParamStepService
-from ebw_titanium_weld.chamber_reducer.contracts import SpecVersionFenceError
+from ebw_titanium_weld.chamber_reducer.contracts import ChamberShardTotals, SpecVersionFenceError
 from ebw_titanium_weld.chamber_reducer.service import ChamberDyadicReducer
 from ebw_titanium_weld.penetration_norm.service import PenetrationNormService
 from ebw_titanium_weld.seam_pulse_intake.contracts import IntakePolicy, SeamPulseFrame
@@ -182,24 +182,55 @@ class BeadParityBenchService:
 
             journal.promote_spec_version(expected_active_version=1, note="v2_trial")
             directive = journal.rollback_to_spec(target_spec_version=1, reason="drift_rollback")
-            reducer.reset_for_rollback(directive.active_spec_version, directive.restored_totals)
-            step_svc.rollback_to_state(directive.active_spec_version, directive.restored_weights, directive.restored_step_index)
+            # Retained spec number (attribution) with an advanced monotonic fence epoch.
+            assert directive.active_spec_version == 1
+            reducer.reset_for_rollback(
+                directive.active_spec_version, directive.restored_totals,
+                fence_epoch=directive.active_fence_epoch,
+            )
+            step_svc.rollback_to_state(
+                directive.active_spec_version, directive.restored_weights,
+                directive.restored_step_index, fence_epoch=directive.active_fence_epoch,
+            )
             gate_v1.sync_spec_version(directive.active_spec_version)
 
-            iso_red = iso_step = iso_gate = False
+            iso_red = iso_step = iso_gate = iso_epoch = False
             try:
                 reducer.apply_shard("stale-v1", shard)
             except SpecVersionFenceError:
                 iso_red = True
+            # The step service fences on epoch: a lagging micro-batch on the same spec
+            # number but an old epoch must be rejected rather than polluting the model.
+            stale_step = BeamParamStepService(
+                config=self._opt_config, spec_version=directive.active_spec_version,
+                fence_epoch=directive.active_fence_epoch,
+            )
             try:
-                step_svc.stage_micro_batch(normed, "stale-v1-step", decision.frame_weights)
+                stale_step.stage_micro_batch(
+                    normed, "stale-epoch-step", decision.frame_weights,
+                    source_fence_epoch=directive.from_fence_epoch,
+                )
             except GradientFenceError:
                 iso_step = True
+            # The gate's spec fence still rejects frames of a genuinely different spec.
             try:
-                gate_v1.evaluate_frames(frames_v1)
+                SpatterDriftGateService(
+                    active_spec_version=directive.active_spec_version + 1
+                ).evaluate_frames(frames_v1)
             except StaleSpecVersionError:
                 iso_gate = True
-            rollback_isolated = iso_red and iso_step and iso_gate
+            # Same spec_version number but a lagging epoch must still be fenced out.
+            stale_epoch_shard = ChamberShardTotals(
+                shard_id="stale-epoch", spec_version=directive.active_spec_version, dim=shard.dim,
+                active_count=shard.active_count, scaled_vector_sum=shard.scaled_vector_sum,
+                scaled_weight_sum=shard.scaled_weight_sum, scaled_loss_sum=shard.scaled_loss_sum,
+                tree_digest=shard.tree_digest, fence_epoch=directive.from_fence_epoch,
+            )
+            try:
+                reducer.apply_shard("stale-epoch-batch", stale_epoch_shard)
+            except SpecVersionFenceError:
+                iso_epoch = True
+            rollback_isolated = iso_red and iso_step and iso_gate and iso_epoch
         finally:
             journal.close()
 

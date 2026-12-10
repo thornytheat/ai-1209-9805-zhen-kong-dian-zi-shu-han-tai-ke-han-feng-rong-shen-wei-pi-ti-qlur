@@ -45,10 +45,12 @@ def merge_shard_totals(shards: Sequence[ChamberShardTotals], shard_id: str = "me
     """Merge multiple ChamberShardTotals with exact associative integer addition."""
     if not shards:
         raise ValueError("cannot merge an empty shard sequence")
-    spec_v, dim = shards[0].spec_version, shards[0].dim
+    spec_v, dim, epoch = shards[0].spec_version, shards[0].dim, shards[0].fence_epoch
     for shard in shards[1:]:
         if shard.spec_version != spec_v:
             raise SpecVersionFenceError(f"shard spec_version mismatch: {shard.spec_version} != {spec_v}")
+        if shard.fence_epoch != epoch:
+            raise SpecVersionFenceError(f"shard fence_epoch mismatch: {shard.fence_epoch} != {epoch}")
         if shard.dim != dim:
             raise ValueError(f"shard dimension mismatch: {shard.dim} != {dim}")
 
@@ -61,17 +63,23 @@ def merge_shard_totals(shards: Sequence[ChamberShardTotals], shard_id: str = "me
         loss_acc += shard.scaled_loss_sum
         active_acc += shard.active_count
     vec_t = tuple(vec_acc)
-    return ChamberShardTotals(shard_id, spec_v, dim, active_acc, vec_t, weight_acc, loss_acc, _state_digest(spec_v, vec_t, weight_acc, loss_acc, active_acc))
+    return ChamberShardTotals(
+        shard_id, spec_v, dim, active_acc, vec_t, weight_acc, loss_acc,
+        _state_digest(spec_v, vec_t, weight_acc, loss_acc, active_acc), epoch,
+    )
 
 
 class ChamberDyadicReducer:
     """Exact 10^12 integer dyadic-tree reducer with batch retraction and rollback fencing."""
 
-    def __init__(self, dim: int, spec_version: int = 1) -> None:
+    def __init__(self, dim: int, spec_version: int = 1, fence_epoch: int = 1) -> None:
         if dim < 1 or spec_version < 1:
             raise ValueError("dim and spec_version must be >= 1")
+        if fence_epoch < 1:
+            raise ValueError("fence_epoch must be >= 1")
         self._dim = dim
         self._spec_version = spec_version
+        self._fence_epoch = fence_epoch
         self._vec_sum: list[int] = [0] * dim
         self._weight_sum = 0
         self._loss_sum = 0
@@ -85,6 +93,10 @@ class ChamberDyadicReducer:
     @property
     def spec_version(self) -> int:
         return self._spec_version
+
+    @property
+    def fence_epoch(self) -> int:
+        return self._fence_epoch
 
     def reduce_shard(
         self,
@@ -112,7 +124,10 @@ class ChamberDyadicReducer:
         leaves.sort(key=lambda leaf: leaf[0])
         if not leaves:
             z_vec = tuple(0 for _ in range(self._dim))
-            return ChamberShardTotals(shard_id, target_spec, self._dim, 0, z_vec, 0, 0, _state_digest(target_spec, z_vec, 0, 0, 0))
+            return ChamberShardTotals(
+                shard_id, target_spec, self._dim, 0, z_vec, 0, 0,
+                _state_digest(target_spec, z_vec, 0, 0, 0), self._fence_epoch,
+            )
 
         level = [(v, w, l, h) for _, v, w, l, h in leaves]
         while len(level) > 1:
@@ -129,10 +144,37 @@ class ChamberDyadicReducer:
             level = nxt
 
         r_vec, r_w, r_l, r_h = level[0]
-        return ChamberShardTotals(shard_id, target_spec, self._dim, len(leaves), r_vec, r_w, r_l, r_h)
+        return ChamberShardTotals(
+            shard_id, target_spec, self._dim, len(leaves), r_vec, r_w, r_l, r_h, self._fence_epoch,
+        )
 
     def apply_shard(self, batch_key: str, shard: ChamberShardTotals) -> ChamberAccumulatorSnapshot:
-        """Apply an exact shard total into the running accumulator under spec fencing."""
+        """Apply an exact shard total into the running accumulator under spec+epoch fencing."""
+        if shard.spec_version != self._spec_version:
+            raise SpecVersionFenceError(f"shard v{shard.spec_version} != reducer v{self._spec_version}")
+        if shard.fence_epoch != self._fence_epoch:
+            raise SpecVersionFenceError(
+                f"shard epoch e{shard.fence_epoch} != reducer epoch e{self._fence_epoch}"
+            )
+        if shard.dim != self._dim:
+            raise ValueError(f"shard dim {shard.dim} != reducer dim {self._dim}")
+        if batch_key in self._applied_batches:
+            return self.snapshot()
+        for d in range(self._dim):
+            self._vec_sum[d] += shard.scaled_vector_sum[d]
+        self._weight_sum += shard.scaled_weight_sum
+        self._loss_sum += shard.scaled_loss_sum
+        self._active_count += shard.active_count
+        self._applied_batches[batch_key] = shard
+        return self.snapshot()
+
+    def replay_committed_shard(self, batch_key: str, shard: ChamberShardTotals) -> ChamberAccumulatorSnapshot:
+        """Replay a trusted durable checkpoint when rebuilding state after restart/rollback.
+
+        Epoch fencing is intentionally bypassed: surviving checkpoints legitimately carry
+        the epoch in which they were originally committed, while the accumulator now runs
+        on a newer fence epoch. Spec version and dimension are still validated.
+        """
         if shard.spec_version != self._spec_version:
             raise SpecVersionFenceError(f"shard v{shard.spec_version} != reducer v{self._spec_version}")
         if shard.dim != self._dim:
@@ -165,11 +207,16 @@ class ChamberDyadicReducer:
         self,
         target_spec_version: int,
         restored_totals: ChamberShardTotals | None = None,
+        fence_epoch: int | None = None,
     ) -> ChamberAccumulatorSnapshot:
-        """Clear stale staged totals and fence accumulator to the rolled-back spec version."""
+        """Clear stale staged totals and fence accumulator to the rolled-back spec/epoch."""
         if target_spec_version < 1:
             raise ValueError("target_spec_version must be >= 1")
+        target_epoch = self._fence_epoch if fence_epoch is None else fence_epoch
+        if target_epoch < 1:
+            raise ValueError("fence_epoch must be >= 1")
         self._spec_version = target_spec_version
+        self._fence_epoch = target_epoch
         self._applied_batches.clear()
         if restored_totals is None:
             self._vec_sum, self._weight_sum, self._loss_sum, self._active_count = [0] * self._dim, 0, 0, 0
@@ -188,4 +235,5 @@ class ChamberDyadicReducer:
             self._spec_version, self._dim, self._active_count, vec_t, self._weight_sum, self._loss_sum,
             tuple(sorted(self._applied_batches.keys())),
             _state_digest(self._spec_version, vec_t, self._weight_sum, self._loss_sum, self._active_count),
+            self._fence_epoch,
         )

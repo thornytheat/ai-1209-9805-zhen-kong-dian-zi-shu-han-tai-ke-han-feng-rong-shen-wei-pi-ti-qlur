@@ -66,7 +66,7 @@ class TestApiAndCli(unittest.TestCase):
         self.assertEqual(ret["accumulator_weight_sum"], 0)
         self.assertEqual(ret["accumulator_scaled_sum"], [0, 0, 0, 0, 0])
 
-    def test_router_rollback_isolates_stale_spec_commits(self) -> None:
+    def test_router_rollback_retains_spec_and_fences_stale_writes(self) -> None:
         self.router.dispatch(
             "POST",
             "/api/v1/welds/commit",
@@ -89,10 +89,14 @@ class TestApiAndCli(unittest.TestCase):
             {"target_spec_version": 1, "reason": "thermal_drift"},
         )
         self.assertEqual(code_rb, 200)
-        self.assertEqual(rb["directive"]["active_spec_version"], 3)
-        self.assertEqual(rb["gate_spec_version"], 3)
-        self.assertEqual(rb["reducer_spec_version"], 3)
+        # Attribution retained: active spec is still v1, but the fence epoch advanced.
+        self.assertEqual(rb["directive"]["active_spec_version"], 1)
+        self.assertEqual(rb["directive"]["active_fence_epoch"], 3)
+        self.assertEqual(rb["gate_spec_version"], 1)
+        self.assertEqual(rb["reducer_spec_version"], 1)
+        self.assertEqual(rb["active_fence_epoch"], 3)
 
+        # Genuinely different spec versions are still rejected by the gate.
         code_stale, err = self.router.dispatch(
             "POST",
             "/api/v1/welds/commit",
@@ -100,6 +104,125 @@ class TestApiAndCli(unittest.TestCase):
         )
         self.assertEqual(code_stale, 409)
         self.assertEqual(err["error"], "StaleSpecVersionError")
+
+    def test_rollback_keeps_ledger_weights_and_alarms_consistent(self) -> None:
+        # Two stable-process batches with a quarantined frame in the first.
+        spatter_frames = [
+            f.to_dict() for f in generate_synthetic_weld_frames(count=10, spec_version=1, seed=55)
+        ]
+        spatter_frames[0]["vapor_plume_index"] = 9.9
+        code_a, _ = self.router.dispatch(
+            "POST", "/api/v1/welds/commit", {"batch_key": "STAB-A", "frames": spatter_frames}
+        )
+        self.assertEqual(code_a, 201)
+        more_frames = [
+            f.to_dict() for f in generate_synthetic_weld_frames(count=8, spec_version=1, seed=66)
+        ]
+        self.router.dispatch(
+            "POST", "/api/v1/welds/commit", {"batch_key": "STAB-B", "frames": more_frames}
+        )
+        before = self.router.dispatch("GET", "/api/v1/welds/specs")[1]
+        stable_weight_sum = before["accumulator"]["scaled_weight_sum"]
+        stable_count = before["accumulator"]["active_count"]
+        stable_weights = before["active_spec"]["weights"]
+        self.assertGreater(stable_count, 0)
+        self.assertGreater(stable_weight_sum, 0)
+
+        # Drift on a trial version, then roll back to the stable process.
+        self.pipeline.promote_spec(note="drift_trial")
+        drift_frames = [
+            f.to_dict() for f in generate_synthetic_weld_frames(count=6, spec_version=2, seed=77)
+        ]
+        drift_frames[0]["vapor_plume_index"] = 8.8
+        self.router.dispatch(
+            "POST", "/api/v1/welds/commit", {"batch_key": "DRIFT-1", "frames": drift_frames}
+        )
+        code_rb, rb = self.router.dispatch(
+            "POST", "/api/v1/welds/rollback", {"target_spec_version": 1, "reason": "recover"}
+        )
+        self.assertEqual(code_rb, 200)
+
+        after = self.router.dispatch("GET", "/api/v1/welds/specs")[1]
+        # Ledger rebuilt (not empty) and equal to the pre-drift stable totals.
+        self.assertEqual(after["accumulator"]["scaled_weight_sum"], stable_weight_sum)
+        self.assertEqual(after["accumulator"]["active_count"], stable_count)
+        # Non-zero model weights survived.
+        self.assertEqual(after["active_spec"]["weights"], stable_weights)
+        self.assertNotEqual(stable_weights, [0.0, 0.0, 0.0, 0.0, 0.0])
+        # Drift alarms are excluded from the current view; stable alarm remains.
+        self.assertEqual(after["quarantine_count"], 1)
+        self.assertEqual(after["quarantine"][0]["frame_id"], spatter_frames[0]["frame_id"])
+        self.assertEqual(after["gate_chamber_quarantine_counts"], {spatter_frames[0]["chamber_id"]: 1})
+        # Full audit history still contains both epochs' alarms.
+        self.assertEqual(after["quarantine_history_count"], 2)
+        self.assertEqual(rb["directive"]["surviving_batch_keys"], ["STAB-A", "STAB-B"])
+        self.assertEqual(rb["directive"]["invalidated_batch_keys"], ["DRIFT-1"])
+
+    def test_restart_recomputes_identical_state_from_durable_journal(self) -> None:
+        import tempfile
+        from pathlib import Path
+
+        frames = [f.to_dict() for f in generate_synthetic_weld_frames(count=10, spec_version=1, seed=88)]
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_file = str(Path(tmpdir) / "restart.sqlite3")
+            p1 = WeldAlignmentPipeline(db_path=db_file)
+            r1 = WeldApiRouter(p1)
+            r1.dispatch("POST", "/api/v1/welds/commit", {"batch_key": "P1-A", "frames": frames})
+            p1.promote_spec(note="trial")
+            v2 = [f.to_dict() for f in generate_synthetic_weld_frames(count=6, spec_version=2, seed=91)]
+            r1.dispatch("POST", "/api/v1/welds/commit", {"batch_key": "P1-V2", "frames": v2})
+            r1.dispatch("POST", "/api/v1/welds/rollback", {"target_spec_version": 1, "reason": "recover"})
+            expected = r1.dispatch("GET", "/api/v1/welds/specs")[1]
+            p1.close()
+
+            p2 = WeldAlignmentPipeline(db_path=db_file)
+            try:
+                r2 = WeldApiRouter(p2)
+                restarted = r2.dispatch("GET", "/api/v1/welds/specs")[1]
+                self.assertEqual(
+                    restarted["accumulator"]["scaled_vector_sum"],
+                    expected["accumulator"]["scaled_vector_sum"],
+                )
+                self.assertEqual(
+                    restarted["accumulator"]["scaled_weight_sum"],
+                    expected["accumulator"]["scaled_weight_sum"],
+                )
+                self.assertEqual(
+                    restarted["accumulator"]["active_count"], expected["accumulator"]["active_count"]
+                )
+                self.assertEqual(restarted["accumulator"]["state_digest"], expected["accumulator"]["state_digest"])
+                self.assertEqual(restarted["active_spec"]["weights"], expected["active_spec"]["weights"])
+                self.assertEqual(restarted["active_spec"]["fence_epoch"], expected["active_spec"]["fence_epoch"])
+                self.assertEqual(restarted["quarantine_count"], expected["quarantine_count"])
+                self.assertEqual(
+                    restarted["gate_chamber_quarantine_counts"],
+                    expected["gate_chamber_quarantine_counts"],
+                )
+            finally:
+                p2.close()
+
+    def test_lagging_same_spec_micro_batch_is_rejected_by_epoch(self) -> None:
+        self.router.dispatch(
+            "POST", "/api/v1/welds/commit",
+            {"batch_key": "EP-A", "frames": self.sample_frames},
+        )
+        self.pipeline.promote_spec(note="trial")
+        self.router.dispatch(
+            "POST", "/api/v1/welds/rollback", {"target_spec_version": 1, "reason": "recover"}
+        )
+        overview = self.router.dispatch("GET", "/api/v1/welds/specs")[1]
+        active_epoch = overview["active_spec"]["fence_epoch"]
+        # Same spec_version=1 frames, but the producer still carries the pre-rollback epoch.
+        code, err = self.router.dispatch(
+            "POST", "/api/v1/welds/commit",
+            {
+                "batch_key": "EP-LAG",
+                "expected_fence_epoch": active_epoch - 2,
+                "frames": self.sample_frames,
+            },
+        )
+        self.assertEqual(code, 409)
+        self.assertEqual(err["error"], "FenceEpochConflictError")
 
     def test_router_validation_and_not_found_errors(self) -> None:
         code_bad, _ = self.router.dispatch("POST", "/api/v1/welds/commit", {"batch_key": ""})

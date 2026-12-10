@@ -8,6 +8,7 @@ import unittest
 from ebw_titanium_weld.chamber_reducer.contracts import (
     FIXED_SCALE,
     ChamberContribution,
+    ChamberShardTotals,
     SpecVersionFenceError,
 )
 from ebw_titanium_weld.chamber_reducer.service import (
@@ -118,6 +119,23 @@ class TestChamberReducer(unittest.TestCase):
         self.assertEqual(snap.active_count, 0)
         with self.assertRaises(SpecVersionFenceError):
             reducer.apply_shard("b1-late", b1)
+
+    def test_fence_epoch_rejects_same_spec_shard_from_lagging_epoch(self) -> None:
+        reducer = ChamberDyadicReducer(dim=3, spec_version=1, fence_epoch=3)
+        fresh = reducer.reduce_shard([_contrib("OK-1", (1.0, 2.0, 3.0), spec_version=1)], shard_id="ok")
+        self.assertEqual(fresh.fence_epoch, 3)
+        reducer.apply_shard("ok", fresh)
+        stale = ChamberShardTotals(
+            shard_id="stale", spec_version=1, dim=3, active_count=1,
+            scaled_vector_sum=(1, 2, 3), scaled_weight_sum=10**12, scaled_loss_sum=0,
+            tree_digest="d", fence_epoch=1,
+        )
+        with self.assertRaises(SpecVersionFenceError):
+            reducer.apply_shard("late-epoch", stale)
+        # Rebuilding with restored totals keeps the new epoch and survives restart replay.
+        snap = reducer.reset_for_rollback(target_spec_version=1, restored_totals=fresh, fence_epoch=4)
+        self.assertEqual(snap.fence_epoch, 4)
+        self.assertEqual(snap.scaled_weight_sum, fresh.scaled_weight_sum)
 
 
 if __name__ == "__main__":

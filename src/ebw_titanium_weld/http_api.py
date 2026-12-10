@@ -14,6 +14,7 @@ from ebw_titanium_weld.pipeline import WeldAlignmentPipeline
 from ebw_titanium_weld.spatter_drift_gate.contracts import StaleSpecVersionError
 from ebw_titanium_weld.weld_state_journal.contracts import (
     ConcurrencyConflictError,
+    FenceEpochConflictError,
     IdempotencyConflictError,
 )
 
@@ -66,12 +67,14 @@ class WeldApiRouter:
                 cutoff = payload.get("cutoff_ts_ms")
                 mb_size = payload.get("micro_batch_size")
                 exp_rev = payload.get("expected_revision")
+                exp_epoch = payload.get("expected_fence_epoch")
                 result = self._pipeline.commit_batch(
                     batch_key=batch_key,
                     raw_frames=frames,
                     cutoff_ts_ms=None if cutoff is None else int(cutoff),
                     micro_batch_size=None if mb_size is None else int(mb_size),
                     expected_revision=None if exp_rev is None else int(exp_rev),
+                    expected_fence_epoch=None if exp_epoch is None else int(exp_epoch),
                 )
                 code = HTTPStatus.OK if result.get("was_duplicate") else HTTPStatus.CREATED
                 return code, result
@@ -108,6 +111,7 @@ class WeldApiRouter:
 
         except (
             ConcurrencyConflictError,
+            FenceEpochConflictError,
             IdempotencyConflictError,
             StaleSpecVersionError,
             GradientFenceError,

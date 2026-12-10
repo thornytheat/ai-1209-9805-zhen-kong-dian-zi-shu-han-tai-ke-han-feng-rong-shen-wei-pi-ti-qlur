@@ -54,6 +54,7 @@ class BeamParamStepService:
         config: BeamOptimizerConfig | None = None,
         initial_weights: Sequence[float] | None = None,
         spec_version: int = 1,
+        fence_epoch: int = 1,
     ) -> None:
         self._config = config or BeamOptimizerConfig()
         if initial_weights is None:
@@ -63,13 +64,20 @@ class BeamParamStepService:
                 raise ValueError(f"expected {DEFAULT_PARAM_DIM} weights")
             self._weights = tuple(float(w) for w in initial_weights)
         self._spec_version = spec_version
+        self._fence_epoch = fence_epoch
         self._step_index = 0
         self._staged_batches = 0
-        self._reducer = ChamberDyadicReducer(dim=DEFAULT_PARAM_DIM, spec_version=spec_version)
+        self._reducer = ChamberDyadicReducer(
+            dim=DEFAULT_PARAM_DIM, spec_version=spec_version, fence_epoch=fence_epoch
+        )
 
     @property
     def spec_version(self) -> int:
         return self._spec_version
+
+    @property
+    def fence_epoch(self) -> int:
+        return self._fence_epoch
 
     @property
     def step_index(self) -> int:
@@ -108,8 +116,13 @@ class BeamParamStepService:
         pulses: Sequence[NormalizedPulse],
         micro_batch_key: str,
         frame_weights: Mapping[str, float] | None = None,
+        source_fence_epoch: int | None = None,
     ) -> ChamberShardTotals:
-        """Quantize and stage one micro-batch of penetration gradients under spec fencing."""
+        """Quantize and stage one micro-batch of penetration gradients under spec+epoch fencing."""
+        if source_fence_epoch is not None and source_fence_epoch != self._fence_epoch:
+            raise GradientFenceError(
+                f"micro-batch epoch e{source_fence_epoch} != optimizer epoch e{self._fence_epoch}"
+            )
         contributions = [
             self._pulse_to_contribution(p, None if frame_weights is None else frame_weights.get(p.frame_id))
             for p in pulses
@@ -147,15 +160,25 @@ class BeamParamStepService:
             snap.active_count, raw_grad, clipped_grad, new_weights, snap.scaled_vector_sum, snap.scaled_weight_sum,
         )
 
-    def rollback_to_state(self, target_spec_version: int, weights: Sequence[float], step_index: int) -> BeamParamState:
+    def rollback_to_state(
+        self,
+        target_spec_version: int,
+        weights: Sequence[float],
+        step_index: int,
+        fence_epoch: int | None = None,
+    ) -> BeamParamState:
         """Restore weights and wipe staged micro-batch buffers to isolate stale gradients."""
         if target_spec_version < 1 or step_index < 0 or len(weights) != DEFAULT_PARAM_DIM:
             raise ValueError("invalid rollback state arguments")
+        target_epoch = self._fence_epoch if fence_epoch is None else fence_epoch
+        if target_epoch < 1:
+            raise ValueError("fence_epoch must be >= 1")
         self._spec_version = target_spec_version
+        self._fence_epoch = target_epoch
         self._weights = tuple(float(w) for w in weights)
         self._step_index = step_index
         self._staged_batches = 0
-        self._reducer.reset_for_rollback(target_spec_version)
+        self._reducer.reset_for_rollback(target_spec_version, fence_epoch=target_epoch)
         return self.state()
 
     def state(self) -> BeamParamState:

@@ -95,6 +95,18 @@ class SpatterDriftGateService:
         self._active_spec_version = target_spec_version
         self._chamber_quarantine_counts.clear()
 
+    def rebuild_quarantine_counts(self, active_quarantine_rows: Sequence[dict[str, object]]) -> None:
+        """Rebuild current-epoch chamber alarm counters from durable active quarantine rows.
+
+        Historical rows belonging to rolled-back epochs are excluded so retired alarms
+        never mix into the current alarm view after rollback or restart.
+        """
+        counts: dict[str, int] = {}
+        for row in active_quarantine_rows:
+            chamber_id = str(row["chamber_id"])
+            counts[chamber_id] = counts.get(chamber_id, 0) + 1
+        self._chamber_quarantine_counts = counts
+
     def evaluate_frames(
         self,
         frames: Sequence[SeamPulseFrame],
